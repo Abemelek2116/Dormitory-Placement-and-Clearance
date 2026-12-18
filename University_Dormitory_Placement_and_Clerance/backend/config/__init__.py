@@ -1,2 +1,1 @@
-"""Environment-specific Django settings."""
-
+"""Django project configuration package."""
