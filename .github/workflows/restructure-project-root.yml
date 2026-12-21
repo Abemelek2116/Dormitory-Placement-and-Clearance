@@ -1,0 +1,275 @@
+
+name: Restructure Dormitory Project Root
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Copy files first. Use cleanup only after the copy PR is merged."
+        required: true
+        type: choice
+        options:
+          - copy
+          - cleanup
+        default: copy
+
+permissions:
+  contents: write
+
+jobs:
+  restructure:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Copy nested project files into root
+        if: ${{ inputs.operation == 'copy' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import shutil
+          import filecmp
+
+          source = Path(
+              "University_Dormitory_Placement_and_Clerance"
+          )
+
+          if not source.is_dir():
+              raise SystemExit(
+                  f"ERROR: Original folder not found: {source}"
+              )
+
+          skip_dirs = {
+              ".git",
+              ".venv",
+              "venv",
+              "env",
+              "node_modules",
+              "__pycache__",
+              ".pytest_cache",
+              ".mypy_cache",
+              ".ruff_cache",
+              ".next",
+              "dist",
+              "build",
+              "coverage",
+              "htmlcov",
+          }
+
+          allowed_env_examples = {
+              ".env.example",
+              ".env.sample",
+              ".env.template",
+          }
+
+          copied = []
+          identical = []
+          conflicts = []
+          skipped = []
+
+          for current_dir, dirnames, filenames in os.walk(source):
+              current = Path(current_dir)
+
+              kept_dirs = []
+
+              for dirname in dirnames:
+                  if dirname in skip_dirs:
+                      skipped.append(f"{dirname}/ (ignored directory)")
+                      continue
+
+                  relative_dir = (
+                      current / dirname
+                  ).relative_to(source)
+
+                  destination_dir = Path(".") / relative_dir
+
+                  if (
+                      destination_dir.exists()
+                      and not destination_dir.is_dir()
+                  ):
+                      conflicts.append(
+                          f"{relative_dir}/ (root has a file)"
+                      )
+                      continue
+
+                  kept_dirs.append(dirname)
+
+              dirnames[:] = kept_dirs
+
+              for filename in filenames:
+                  original = current / filename
+                  relative = original.relative_to(source)
+
+                  if original.is_symlink():
+                      skipped.append(f"{relative} (symbolic link)")
+                      continue
+
+                  if filename == ".env":
+                      skipped.append(f"{relative} (environment secret)")
+                      continue
+
+                  if (
+                      filename.startswith(".env.")
+                      and filename not in allowed_env_examples
+                  ):
+                      skipped.append(f"{relative} (environment file)")
+                      continue
+
+                  if (
+                      original.suffix.lower()
+                      in {
+                          ".pyc",
+                          ".sqlite3",
+                          ".db",
+                          ".log",
+                          ".pem",
+                          ".key",
+                          ".p12",
+                          ".pfx",
+                      }
+                      or filename in {".DS_Store", "Thumbs.db", ".coverage"}
+                  ):
+                      skipped.append(f"{relative} (local/generated file)")
+                      continue
+
+                  destination = Path(".") / relative
+
+                  if destination.exists():
+                      if (
+                          destination.is_file()
+                          and filecmp.cmp(
+                              original,
+                              destination,
+                              shallow=False
+                          )
+                      ):
+                          identical.append(str(relative))
+                      else:
+                          conflicts.append(str(relative))
+
+                      continue
+
+                  try:
+                      destination.parent.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
+                      shutil.copy2(original, destination)
+                      copied.append(str(relative))
+
+                  except OSError as error:
+                      conflicts.append(
+                          f"{relative} (copy error: {error})"
+                      )
+
+          report = [
+              "## Project restructuring report",
+              "",
+              f"- Files copied: {len(copied)}",
+              f"- Identical files already at root: {len(identical)}",
+              f"- Conflicts preserved without overwriting: {len(conflicts)}",
+              f"- Local/generated files skipped: {len(skipped)}",
+              "",
+          ]
+
+          if copied:
+              report += ["### Copied files"]
+              report += [f"- `{item}`" for item in copied[:100]]
+
+          if conflicts:
+              report += [
+                  "",
+                  "### Files requiring manual review",
+              ]
+              report += [
+                  f"- `{item}`" for item in conflicts[:100]
+              ]
+
+          if skipped:
+              report += [
+                  "",
+                  "### Skipped files and directories",
+              ]
+              report += [
+                  f"- `{item}`" for item in skipped[:50]
+              ]
+
+          report += [
+              "",
+              "**The original nested directory has NOT been deleted.**",
+          ]
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as summary:
+              summary.write("\n".join(report) + "\n")
+
+          print("\n".join(report))
+          PY
+
+      - name: Remove old nested folder
+        if: ${{ inputs.operation == 'cleanup' }}
+        shell: bash
+        run: |
+          SOURCE="University_Dormitory_Placement_and_Clerance"
+
+          if [ ! -d "$SOURCE" ]; then
+            echo "ERROR: Old directory was not found."
+            exit 1
+          fi
+
+          git rm -r -- "$SOURCE"
+
+          echo "## Old directory cleanup" >> "$GITHUB_STEP_SUMMARY"
+          echo "The old nested directory has been removed on the cleanup branch." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create and push restructuring branch
+        env:
+          OPERATION: ${{ inputs.operation }}
+        shell: bash
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          if [ "$OPERATION" = "copy" ]; then
+            BRANCH="restructure-project-root"
+            MESSAGE="Copy project files into repository root"
+          else
+            BRANCH="remove-old-nested-folder"
+            MESSAGE="Remove old nested project directory"
+          fi
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            echo "ERROR: Branch $BRANCH already exists."
+            echo "Review or remove the previous branch before retrying."
+            exit 1
+          fi
+
+          git switch -c "$BRANCH"
+
+          git add -A
+
+          git commit -m "$MESSAGE"
+
+          git push --set-upstream origin "$BRANCH"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Branch successfully published" >> "$GITHUB_STEP_SUMMARY"
+          echo "Branch: \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Create a pull request to merge these changes into main." >> "$GITHUB_STEP_SUMMARY"
